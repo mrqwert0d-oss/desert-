@@ -1,0 +1,874 @@
+name: Build Desert Wallpaper
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/com/desert/live app/src/main/res/xml
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Desert"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.desert.live"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.desert.live"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:name="android.software.live_wallpaper" android:required="true" />
+              <uses-feature android:name="android.hardware.sensor.accelerometer" android:required="false" />
+              <application android:label="صحراء الأهرامات" android:icon="@android:drawable/sym_def_app_icon">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".DesertService" android:exported="true" android:label="صحراء الأهرامات"
+                      android:permission="android.permission.BIND_WALLPAPER">
+                      <intent-filter><action android:name="android.service.wallpaper.WallpaperService" /></intent-filter>
+                      <meta-data android:name="android.service.wallpaper" android:resource="@xml/wallpaper" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/wallpaper.xml <<'EOF'
+          <wallpaper xmlns:android="http://schemas.android.com/apk/res/android" />
+          EOF
+          cat > app/src/main/java/com/desert/live/MainActivity.kt <<'EOF'
+          package com.desert.live
+
+          import android.app.Activity
+          import android.app.WallpaperManager
+          import android.content.ComponentName
+          import android.content.Intent
+          import android.graphics.Color
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.gravity = Gravity.CENTER
+                  l.setPadding(60, 60, 60, 60)
+                  l.setBackgroundColor(Color.parseColor("#3A2A1A"))
+                  l.layoutDirection = View.LAYOUT_DIRECTION_RTL
+                  val t = TextView(this)
+                  t.text = "🏜 صحراء الأهرامات\n\nرمال بتتطاير لوحدها بالهوا. ضغطة = موجة هوا، ضغطتين = دوامة، ضغطات كتير ورا بعض = عاصفة رمل\n\n"
+                  t.textSize = 20f
+                  t.gravity = Gravity.CENTER
+                  t.setTextColor(Color.parseColor("#E8ECFF"))
+                  val bt = Button(this)
+                  bt.text = "تعيين كخلفية"
+                  bt.setOnClickListener {
+                      try {
+                          startActivity(Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)
+                              .putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, ComponentName(this, DesertService::class.java)))
+                      } catch (e: Exception) {
+                          startActivity(Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER))
+                      }
+                  }
+                  l.addView(t)
+                  l.addView(bt)
+                  setContentView(l)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/desert/live/DesertService.kt <<'EOF'
+          package com.desert.live
+
+          import android.app.WallpaperManager
+          import android.content.Context
+          import android.graphics.*
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.service.wallpaper.WallpaperService
+          import android.view.MotionEvent
+          import android.view.SurfaceHolder
+          import java.nio.ByteBuffer
+          import java.util.Calendar
+          import kotlin.math.*
+          import kotlin.random.Random
+
+          private fun mix(a: Int, b: Int, t: Float): Int = Color.rgb(
+              (Color.red(a) + (Color.red(b) - Color.red(a)) * t).toInt(),
+              (Color.green(a) + (Color.green(b) - Color.green(a)) * t).toInt(),
+              (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t).toInt())
+
+          private fun withA(c: Int, a: Int): Int = (c and 0x00FFFFFF) or (a.coerceIn(0, 255) shl 24)
+
+          private val KH = floatArrayOf(0f, 5.5f, 6.5f, 8f, 16.5f, 18f, 19.5f, 24f)
+          private val KD = floatArrayOf(1f, 1f, 0.5f, 0f, 0f, 0.5f, 1f, 1f)
+          // skyTop, skyBottom, sandShadow, sandLit, pyramidLit, pyramidShade
+          private val NIGHT = intArrayOf(0xFF070B1F.toInt(), 0xFF2A2F66.toInt(), 0xFF181832.toInt(), 0xFF5C64A0.toInt(), 0xFF565C96.toInt(), 0xFF16162E.toInt())
+          private val SUNSET = intArrayOf(0xFF3A306E.toInt(), 0xFFFF965A.toInt(), 0xFF6E3C3C.toInt(), 0xFFF09664.toInt(), 0xFFFAA06E.toInt(), 0xFF784246.toInt())
+          private val DAY = intArrayOf(0xFF4690DC.toInt(), 0xFFF6E2BE.toInt(), 0xFF925C34.toInt(), 0xFFF0C87A.toInt(), 0xFFF4C878.toInt(), 0xFF9C663C.toInt())
+          private val KP = arrayOf(NIGHT, NIGHT, SUNSET, DAY, DAY, SUNSET, NIGHT, NIGHT)
+
+          private fun sunTimes(lat: Double, lon: Double, cal: Calendar): FloatArray {
+              val g = 2.0 * PI / 365.0 * (cal.get(Calendar.DAY_OF_YEAR) - 1)
+              val eq = 229.18 * (0.000075 + 0.001868 * cos(g) - 0.032077 * sin(g) - 0.014615 * cos(2 * g) - 0.040849 * sin(2 * g))
+              val dec = 0.006918 - 0.399912 * cos(g) + 0.070257 * sin(g) - 0.006758 * cos(2 * g) + 0.000907 * sin(2 * g) - 0.002697 * cos(3 * g) + 0.00148 * sin(3 * g)
+              val la = lat * PI / 180.0
+              val ch = cos(90.833 * PI / 180.0) / (cos(la) * cos(dec)) - tan(la) * tan(dec)
+              val ha = acos(ch.coerceIn(-1.0, 1.0)) * 180.0 / PI
+              val off = cal.timeZone.getOffset(cal.timeInMillis) / 3600000.0
+              val r = (720.0 - 4.0 * (lon + ha) - eq) / 60.0 + off
+              val st = (720.0 - 4.0 * (lon - ha) - eq) / 60.0 + off
+              return floatArrayOf((((r % 24.0) + 24.0) % 24.0).toFloat(), (((st % 24.0) + 24.0) % 24.0).toFloat())
+          }
+
+          private fun hash(x: Int, y: Int, s: Int): Float {
+              var h = x * 374761393 + y * 668265263 + s * 1274126177.toInt()
+              h = (h xor (h ushr 13)) * 1274126177
+              h = h xor (h ushr 16)
+              return (h and 0xFFFF) / 65535f
+          }
+
+          private fun smoothArr(a: FloatArray, r: Int): FloatArray {
+              val n = a.size
+              val out = FloatArray(n)
+              val w = (2 * r + 1).toFloat()
+              for (x in 0 until n) {
+                  var s = 0f
+                  for (k in -r..r) s += a[(x + k).coerceIn(0, n - 1)]
+                  out[x] = s / w
+              }
+              return out
+          }
+
+          private fun boxBlur(src: FloatArray, w: Int, h: Int, r: Int): FloatArray {
+              val tmp = FloatArray(w * h)
+              val out = FloatArray(w * h)
+              val n = (2 * r + 1).toFloat()
+              for (y in 0 until h) {
+                  val o = y * w
+                  var acc = 0f
+                  for (k in -r..r) acc += src[o + k.coerceIn(0, w - 1)]
+                  for (x in 0 until w) {
+                      tmp[o + x] = acc / n
+                      acc += src[o + min(w - 1, x + r + 1)] - src[o + max(0, x - r)]
+                  }
+              }
+              for (x in 0 until w) {
+                  var acc = 0f
+                  for (k in -r..r) acc += tmp[k.coerceIn(0, h - 1) * w + x]
+                  for (y in 0 until h) {
+                      out[y * w + x] = acc / n
+                      acc += tmp[min(h - 1, y + r + 1) * w + x] - tmp[max(0, y - r) * w + x]
+                  }
+              }
+              return out
+          }
+
+          private fun layerBase(i: Int, H: Float) = H * (0.52f + 0.105f * i)
+          private fun layerAmp(i: Int, H: Float) = H * (0.075f + 0.012f * i)
+
+          private fun duneProfile(i: Int, np: Int): FloatArray {
+              val rr = Random(10 + i)
+              val f0 = 1.1f + 0.35f * i
+              val h = FloatArray(np)
+              for (k in 0 until 3) {
+                  val fr = f0 * (1f + 0.45f * k) * (0.85f + 0.3f * rr.nextFloat())
+                  val ph = rr.nextFloat()
+                  for (x in 0 until np) {
+                      val u = x / (np - 1f)
+                      val tt = u * fr + ph + 0.04f * sin(u * 9f + k * 2f + (10 + i))
+                      val fc = tt - floor(tt)
+                      val a = if (fc < 0.72f) fc.pow(1.4f) else 0.72f.pow(1.4f) * (1f - fc) / 0.28f
+                      h[x] += a / (1f + 0.9f * k)
+                  }
+              }
+              var mx = 0.0001f
+              for (v in h) mx = max(mx, v)
+              for (x in 0 until np) h[x] /= mx
+              return smoothArr(h, max(1, (np * 0.0235f).toInt()))
+          }
+
+          private fun bakeDune(i: Int, W: Float, H: Float): Array<Bitmap> {
+              val sc = 0.5f
+              val bw = (1.24f * W * sc).toInt()
+              val amp = layerAmp(i, H)
+              val top = layerBase(i, H) - amp
+              val bh = ((H + 20f - top) * sc).toInt()
+              val prof = duneProfile(i, bw)
+              val wb = bw / 1.24f
+              val fs = 300f / wb
+              val ampB = amp * sc
+              val sl = FloatArray(bw) { x -> (prof[min(bw - 1, x + 1)] - prof[max(0, x - 1)]) * 0.5f * wb * 0.35f }
+              val rs = max(1, (9f * wb / 300f).toInt())
+              val litL = smoothArr(FloatArray(bw) { x -> (0.5f + sl[x]).coerceIn(0f, 1f) }, rs)
+              val litR = smoothArr(FloatArray(bw) { x -> (0.5f - sl[x]).coerceIn(0f, 1f) }, rs)
+              val ytop = FloatArray(bw) { x -> (1f - prof[x]) * ampB }
+              val mkL = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
+              val mkR = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
+              val stride = mkL.rowBytes
+              val bl = ByteArray(stride * bh)
+              val br = ByteArray(stride * bh)
+              for (y in 0 until bh) {
+                  for (x in 0 until bw) {
+                      val dyp = y - ytop[x]
+                      if (dyp < -1.5f) continue
+                      val al = ((dyp + 1.5f) / 1.5f).coerceIn(0f, 1f)
+                      val dy = dyp / (ampB * 1.2f)
+                      val w2 = (1f - dy * 0.8f).coerceIn(0.12f, 1f)
+                      val cd = dy.coerceIn(0f, 1f)
+                      val rip = 0.06f * sin(y * 0.7f * fs + x * 0.35f * fs + 4f * sin(x * 0.04f * fs + i)) * (0.5f + dy).coerceIn(0f, 1f)
+                      val grain = (hash(x, y, 90 + i) - 0.5f) * 0.06f
+                      val sL = (((litL[x] * (1f - 0.35f * cd) + 0.1f) * w2 + 0.5f * (1f - w2)) + rip + grain).coerceIn(0f, 1f)
+                      val sR = (((litR[x] * (1f - 0.35f * cd) + 0.1f) * w2 + 0.5f * (1f - w2)) + rip + grain).coerceIn(0f, 1f)
+                      bl[y * stride + x] = (sL * al * 255f).toInt().toByte()
+                      br[y * stride + x] = (sR * al * 255f).toInt().toByte()
+                  }
+              }
+              mkL.copyPixelsFromBuffer(ByteBuffer.wrap(bl))
+              mkR.copyPixelsFromBuffer(ByteBuffer.wrap(br))
+              return arrayOf(mkL, mkR)
+          }
+
+          private fun bakePalm(h: Float, sgn: Int): Bitmap {
+              val s = (h * 1.6f).toInt()
+              val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
+              val cv = Canvas(bmp)
+              val pt = Paint(Paint.ANTI_ALIAS_FLAG)
+              pt.style = Paint.Style.STROKE
+              pt.strokeCap = Paint.Cap.ROUND
+              val bx = s / 2f
+              val by = s - 3f
+              var px = bx
+              var py = by
+              for (k in 1..12) {
+                  val u = k / 12f
+                  val nx = bx + sgn * h * 0.22f * u * u
+                  val ny = by - h * 0.82f * u
+                  pt.color = Color.rgb(104, 72, 44)
+                  pt.strokeWidth = max(1.5f, h * 0.035f * (1f - k / 12f) + 1f)
+                  cv.drawLine(px, py, nx, ny, pt)
+                  px = nx; py = ny
+              }
+              val cx = px
+              val cy = py
+              for (k in 0 until 11) {
+                  val ang = ((-170f + k * 34f) * PI / 180.0).toFloat()
+                  val len = h * 0.42f * (0.85f + 0.15f * sin(k * 2.1f))
+                  var qx = cx
+                  var qy = cy
+                  for (j in 1..8) {
+                      val u = j / 8f
+                      val nx = cx + cos(ang) * len * u
+                      val ny = cy + sin(ang) * len * u + len * 0.55f * u * u
+                      pt.color = if (j % 2 == 0) Color.rgb(46, 98, 52) else Color.rgb(70, 128, 66)
+                      pt.strokeWidth = max(1.2f, len * 0.07f * (1f - j / 8f) + 1f)
+                      cv.drawLine(qx, qy, nx, ny, pt)
+                      val ll = len * 0.14f * (1f - j / 9f)
+                      pt.color = Color.rgb(52, 108, 58)
+                      pt.strokeWidth = 1f
+                      val a2 = ang + 1.22f
+                      val a3 = ang - 1.22f
+                      cv.drawLine(nx, ny, nx + cos(a2) * ll, ny + sin(a2) * ll + ll * 0.5f, pt)
+                      cv.drawLine(nx, ny, nx + cos(a3) * ll, ny + sin(a3) * ll + ll * 0.5f, pt)
+                      qx = nx; qy = ny
+                  }
+              }
+              return bmp
+          }
+
+          private fun bakeCloud(r: Float): Bitmap {
+              val m = 8
+              val w = (3.5f * r).toInt() + 2 * m
+              val h = (2.7f * r).toInt() + 2 * m
+              val a = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8)
+              val c = Canvas(a)
+              val pt = Paint(Paint.ANTI_ALIAS_FLAG)
+              pt.color = Color.BLACK
+              val cx = w / 2f
+              val cy = h / 2f
+              val cl = arrayOf(floatArrayOf(0f, 0f, 1f), floatArrayOf(-0.9f, 0.2f, 0.7f), floatArrayOf(0.9f, 0.15f, 0.75f), floatArrayOf(0.3f, -0.35f, 0.7f), floatArrayOf(-0.4f, 0.45f, 0.8f))
+              for (q in cl) c.drawCircle(cx + q[0] * r, cy + q[1] * r, q[2] * r, pt)
+              val st = a.rowBytes
+              val buf = ByteBuffer.allocate(st * h)
+              a.copyPixelsToBuffer(buf)
+              val bytes = buf.array()
+              val f = FloatArray(w * h) { k -> (bytes[(k / w) * st + (k % w)].toInt() and 0xFF) / 255f }
+              val b = boxBlur(boxBlur(f, w, h, 2), w, h, 2)
+              val res = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8)
+              val st2 = res.rowBytes
+              val out = ByteArray(st2 * h)
+              for (y in 0 until h) for (x in 0 until w) out[y * st2 + x] = (b[y * w + x] * 255f).toInt().coerceIn(0, 255).toByte()
+              res.copyPixelsFromBuffer(ByteBuffer.wrap(out))
+              a.recycle()
+              return res
+          }
+
+          private val PALMX = floatArrayOf(0.09f, 0.18f, 0.27f)
+          private val PALMH = floatArrayOf(0.115f, 0.095f, 0.07f)
+          private val PALMS = intArrayOf(1, -1, 1)
+          private val PYR = arrayOf(floatArrayOf(0.30f, 0.17f, 0.655f), floatArrayOf(0.62f, 0.27f, 0.665f), floatArrayOf(0.92f, 0.11f, 0.65f))
+
+          private class Baked(val dunes: Array<Array<Bitmap>>, val palms: Array<Bitmap>, val clouds: Array<Bitmap>)
+
+          private object Baker {
+              private var key = ""
+              private var data: Baked? = null
+
+              @Synchronized
+              fun get(w: Float, h: Float, cs: FloatArray): Baked {
+                  val k = w.toInt().toString() + "x" + h.toInt().toString()
+                  val cur = data
+                  if (cur != null && key == k) return cur
+                  val b = Baked(
+                      Array(4) { i -> bakeDune(i, w, h) },
+                      Array(3) { q -> bakePalm(h * PALMH[q], PALMS[q]) },
+                      Array(cs.size) { i -> bakeCloud(w * cs[i]) })
+                  data = b
+                  key = k
+                  return b
+              }
+          }
+
+          class DesertService : WallpaperService() {
+              override fun onCreateEngine(): Engine = E()
+
+              inner class E : Engine(), SensorEventListener {
+                  private val h = Handler(Looper.getMainLooper())
+                  private val sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+                  private var W = 1080f
+                  private var H = 2400f
+                  private var vis = false
+                  private var last = 0L
+                  private var t = 0f
+                  private var tx = 0f
+                  private var ty = 0f
+                  private var gx = 0f
+                  private var gy = 0f
+                  private var bx = 0f
+                  private var bz = 0f
+                  private var haveBase = false
+                  private var page = 0f
+                  private var hour = 12f
+                  private var rise = 6.5f
+                  private var setH = 17.5f
+                  private var dark = 0f
+                  private var timeTick = 0
+                  private val pal = IntArray(6)
+                  private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+                  private val path = Path()
+                  private val NP = 180
+                  private val rnd = Random(7)
+                  private val starX = FloatArray(150) { rnd.nextFloat() }
+                  private val starY = FloatArray(150) { rnd.nextFloat() }
+                  private val starS = FloatArray(150) { rnd.nextFloat() }
+                  private val starP = FloatArray(150) { rnd.nextFloat() * 6.28f }
+                  private val cloudX = FloatArray(7) { rnd.nextFloat() * 1.4f }
+                  private val cloudY = FloatArray(7) { 0.06f + rnd.nextFloat() * 0.3f }
+                  private val cloudS = FloatArray(7) { 0.09f + rnd.nextFloat() * 0.1f }
+                  private val cloudV = FloatArray(7) { 0.004f + rnd.nextFloat() * 0.008f }
+                  private val ridge = Array(4) { i -> duneProfile(i, NP) }
+                  private val layerPath = Array(4) { Path() }
+                  private var dunes: Array<Array<Bitmap>>? = null
+                  private var palms: Array<Bitmap>? = null
+                  private var clouds: Array<Bitmap>? = null
+                  private var baking = false
+                  private var needBake = false
+                  private var timeStr = ""
+                  private var dateStr = ""
+                  private var hw = true
+                  private val rect = RectF()
+                  private val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+                  private val bp = Paint(Paint.FILTER_BITMAP_FLAG)
+                  // sand
+                  private val N = 4500
+                  private val ppx = FloatArray(N)
+                  private val ppy = FloatArray(N)
+                  private val pvx = FloatArray(N)
+                  private val pvy = FloatArray(N)
+                  private val page2 = FloatArray(N)
+                  private val plife = FloatArray(N)
+                  private val pact = BooleanArray(N)
+                  private val psz = IntArray(N)
+                  private var nextFree = 0
+                  private val gusts = ArrayList<FloatArray>()
+                  private val vortices = ArrayList<FloatArray>()
+                  private val taps = ArrayList<Long>()
+                  private var lastTap = 0L
+                  private var lastX = 0f
+                  private var lastY = 0f
+                  private var stormT = 0f
+                  private var natural = 15f
+                  private var ambAcc = 0f
+                  private val bucketPts = Array(9) { FloatArray(N * 2) }
+                  private val bucketN = IntArray(9)
+                  private val ALV = intArrayOf(120, 190, 235)
+
+                  private val loop = object : Runnable {
+                      override fun run() {
+                          val now = System.nanoTime()
+                          val dt = if (last == 0L) 0.033f else min(0.1f, (now - last) / 1e9f)
+                          last = now
+                          step(dt)
+                          var cv: Canvas? = null
+                          try {
+                              cv = if (hw) surfaceHolder.surface.lockHardwareCanvas() else surfaceHolder.lockCanvas()
+                              if (cv != null) draw(cv)
+                          } catch (e: Exception) {
+                              hw = false
+                          } finally {
+                              if (cv != null) try { surfaceHolder.surface.unlockCanvasAndPost(cv) } catch (e: Exception) { }
+                          }
+                          if (vis) h.postDelayed(this, 30)
+                      }
+                  }
+
+                  override fun onCreate(sh: SurfaceHolder) { super.onCreate(sh); setTouchEventsEnabled(true) }
+
+                  override fun onSurfaceChanged(hd: SurfaceHolder, f: Int, w: Int, hh: Int) {
+                      super.onSurfaceChanged(hd, f, w, hh)
+                      W = w.toFloat(); H = hh.toFloat(); needBake = true
+                      buildPaths()
+                  }
+
+                  override fun onOffsetsChanged(xo: Float, yo: Float, xs: Float, ys: Float, xp: Int, yp: Int) {
+                      page = if (xs > 0f) (xo - 0.5f) * 2f else 0f
+                  }
+
+                  override fun onVisibilityChanged(v: Boolean) {
+                      vis = v
+                      h.removeCallbacks(loop)
+                      if (v) {
+                          last = 0L
+                          sm.registerListener(this, sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER), SensorManager.SENSOR_DELAY_GAME)
+                          h.post(loop)
+                      } else sm.unregisterListener(this)
+                  }
+
+                  override fun onDestroy() { vis = false; h.removeCallbacks(loop); sm.unregisterListener(this); super.onDestroy() }
+
+                  override fun onSensorChanged(e: SensorEvent) {
+                      val ax = e.values[0]
+                      val az = e.values[2]
+                      if (!haveBase) { bx = ax; bz = az; haveBase = true }
+                      bx += (ax - bx) * 0.0008f
+                      bz += (az - bz) * 0.0008f
+                      tx = ((ax - bx) / 3.5f).coerceIn(-1f, 1f)
+                      ty = ((az - bz) / 3.5f).coerceIn(-1f, 1f)
+                  }
+
+                  override fun onAccuracyChanged(s: Sensor?, a: Int) { }
+
+                  override fun onTouchEvent(e: MotionEvent) { if (e.action == MotionEvent.ACTION_UP) tap(e.x, e.y) }
+
+                  override fun onCommand(action: String?, x: Int, y: Int, z: Int, extras: Bundle?, resultRequested: Boolean): Bundle? {
+                      if (action == WallpaperManager.COMMAND_TAP) tap(x.toFloat(), y.toFloat())
+                      return null
+                  }
+
+                  private fun rf(a: Float, b: Float): Float = a + (b - a) * Random.nextFloat()
+
+                  private fun tap(x: Float, y: Float) {
+                      val n = System.currentTimeMillis()
+                      if (n - lastTap < 60) return
+                      taps.add(n)
+                      while (taps.isNotEmpty() && n - taps[0] > 2500) taps.removeAt(0)
+                      val prev = lastTap
+                      val px0 = lastX
+                      val py0 = lastY
+                      lastTap = n; lastX = x; lastY = y
+                      if (taps.size >= 4) { stormT = 6f; return }
+                      if (n - prev < 450 && hypot(x - px0, y - py0) < W * 0.2f) vortices.add(floatArrayOf(x, y, 0f))
+                      gusts.add(floatArrayOf(x, 0f, 1f))
+                  }
+
+                  private fun spawn(x: Float, y: Float, vx: Float, vy: Float, life: Float) {
+                      var tries = 0
+                      while (tries < N) {
+                          val i = nextFree
+                          nextFree = (nextFree + 1) % N
+                          if (!pact[i]) {
+                              ppx[i] = x; ppy[i] = y; pvx[i] = vx; pvy[i] = vy
+                              page2[i] = 0f; plife[i] = life; pact[i] = true
+                              psz[i] = 1 + Random.nextInt(3)
+                              return
+                          }
+                          tries++
+                      }
+                  }
+
+                  private fun crestY(i: Int, x: Float): Float {
+                      val sh = gx * (0.012f + 0.017f * i) * W
+                      val u = ((x - sh) / W + 0.12f) / 1.24f
+                      val k = (u * (NP - 1f)).toInt().coerceIn(0, NP - 1)
+                      return layerBase(i, H) - layerAmp(i, H) * ridge[i][k]
+                  }
+
+                  private fun buildPaths() {
+                      for (i in 0 until 4) {
+                          val base = layerBase(i, H)
+                          val amp = layerAmp(i, H)
+                          val ph = layerPath[i]
+                          ph.reset()
+                          ph.moveTo(-0.12f * W, H + 40f)
+                          for (k in 0 until NP) ph.lineTo((-0.12f + 1.24f * k / (NP - 1f)) * W, base - amp * ridge[i][k])
+                          ph.lineTo(1.12f * W, H + 40f)
+                          ph.close()
+                      }
+                  }
+
+                  private fun updateTime() {
+                      val cal = Calendar.getInstance()
+                      hour = cal.get(Calendar.HOUR_OF_DAY) + cal.get(Calendar.MINUTE) / 60f
+                      val stt = sunTimes(30.04, 31.24, cal)
+                      rise = stt[0]; setH = stt[1]
+                      KH[1] = rise - 1f; KH[2] = rise; KH[3] = rise + 1f; KH[4] = setH - 1f; KH[5] = setH; KH[6] = setH + 1f
+                      var k = 0
+                      while (k < KH.size - 2 && hour >= KH[k + 1]) k++
+                      val f = ((hour - KH[k]) / (KH[k + 1] - KH[k])).coerceIn(0f, 1f)
+                      for (i in 0 until 6) pal[i] = mix(KP[k][i], KP[k + 1][i], f)
+                      dark = KD[k] + (KD[k + 1] - KD[k]) * f
+                      val h24 = cal.get(Calendar.HOUR_OF_DAY)
+                      val h12 = if (h24 % 12 == 0) 12 else h24 % 12
+                      val mi = cal.get(Calendar.MINUTE)
+                      timeStr = h12.toString() + ":" + (if (mi < 10) "0" else "") + mi.toString() + (if (h24 < 12) " AM" else " PM")
+                      val dd = cal.get(Calendar.DAY_OF_MONTH)
+                      val mm = cal.get(Calendar.MONTH) + 1
+                      dateStr = (if (dd < 10) "0" else "") + dd.toString() + "/" + (if (mm < 10) "0" else "") + mm.toString() + "/" + cal.get(Calendar.YEAR).toString()
+                  }
+
+                  private fun bake() {
+                      if (baking) { needBake = true; return }
+                      baking = true
+                      val w = W
+                      val hh = H
+                      val cs = cloudS.copyOf()
+                      Thread {
+                          try {
+                              val res = Baker.get(w, hh, cs)
+                              h.post { dunes = res.dunes; palms = res.palms; clouds = res.clouds; baking = false }
+                          } catch (ex: Throwable) {
+                              h.post { baking = false }
+                          }
+                      }.start()
+                  }
+
+                  private fun step(dt: Float) {
+                      t += dt
+                      if (timeTick <= 0) { timeTick = 40; updateTime() } else timeTick--
+                      gx += (tx + page * 0.6f - gx) * 0.1f
+                      gy += (ty - gy) * 0.1f
+                      if (needBake && W > 1f) { needBake = false; bake() }
+                      val sc = W / 300f
+                      // natural gusts
+                      natural -= dt
+                      if (natural <= 0f) { gusts.add(floatArrayOf(rf(0f, W * 0.6f), 0f, 0.4f)); natural = rf(12f, 25f) }
+                      // ambient wind lifting sand from the crests
+                      ambAcc += 96f * dt
+                      while (ambAcc >= 1f) {
+                          ambAcc -= 1f
+                          val x = rf(0f, W)
+                          val ly = 1 + Random.nextInt(3)
+                          spawn(x, crestY(ly, x) - 2f, rf(18f, 34f) * sc, rf(-24f, -8f) * sc, rf(1.2f, 2.6f))
+                      }
+                      // gust fronts
+                      val gi = gusts.iterator()
+                      while (gi.hasNext()) {
+                          val g = gi.next()
+                          g[1] += dt
+                          val front = g[0] + g[1] * 0.5f * W
+                          if (front > W * 1.1f) { gi.remove(); continue }
+                          var n = (2200f * g[2] * dt + Random.nextFloat()).toInt()
+                          while (n > 0) {
+                              n--
+                              spawn(front + rf(-0.08f, 0.08f) * W, rf(0.5f, 0.95f) * H, rf(110f, 210f) * sc * (0.5f + 0.5f * g[2]), rf(-90f, -20f) * sc, rf(1.2f, 2.8f))
+                          }
+                      }
+                      // storm
+                      var sI = 0f
+                      if (stormT > 0f) {
+                          stormT -= dt
+                          sI = min(min(1f, stormT / 1.5f), ((6f - stormT) / 0.8f).coerceIn(0f, 1f))
+                          var n = (2500f * sI * dt + Random.nextFloat()).toInt()
+                          while (n > 0) {
+                              n--
+                              spawn(rf(-0.05f, 0.2f) * W, rf(0.45f, 0.95f) * H, rf(160f, 260f) * sc, rf(-60f, -10f) * sc, rf(1.4f, 3f))
+                          }
+                      }
+                      stormI = sI
+                      // vortices
+                      val vi = vortices.iterator()
+                      while (vi.hasNext()) {
+                          val v = vi.next()
+                          v[2] += dt
+                          if (v[2] > 2.6f) { vi.remove(); continue }
+                          var n = (1500f * dt + Random.nextFloat()).toInt()
+                          while (n > 0) {
+                              n--
+                              spawn(v[0] + rf(-0.15f, 0.15f) * W, v[1] + rf(-0.05f, 0.1f) * H, rf(-20f, 20f) * sc, rf(-40f, -5f) * sc, rf(1.6f, 2.8f))
+                          }
+                      }
+                      // physics
+                      val boost = 40f * sc * sI
+                      for (q in 0 until N) {
+                          if (!pact[q]) continue
+                          pvx[q] += (Random.nextFloat() - 0.5f) * 12f * sc * dt + boost * dt
+                          pvy[q] += 30f * sc * dt
+                          for (v in vortices) {
+                              val f = if (v[2] > 2.0f) (2.6f - v[2]) / 0.6f else 1f
+                              val dx = ppx[q] - v[0]
+                              val dy = ppy[q] - v[1]
+                              val r = hypot(dx, dy) + 0.001f
+                              val inf = exp(-r / (0.32f * W)) * f
+                              pvx[q] += (-dy / r * 210f * inf - dx / r * 40f * inf) * dt * 3f * sc
+                              pvy[q] += (dx / r * 210f * inf - dy / r * 40f * inf - 60f * inf) * dt * 3f * sc
+                          }
+                          pvx[q] *= 1f - 0.6f * dt
+                          pvy[q] *= 1f - 0.4f * dt
+                          ppx[q] += pvx[q] * dt
+                          ppy[q] += pvy[q] * dt
+                          page2[q] += dt
+                          if (page2[q] > plife[q] || ppx[q] < -0.05f * W || ppx[q] > 1.05f * W || ppy[q] > H) pact[q] = false
+                      }
+                  }
+
+                  private var stormI = 0f
+
+                  private fun lumAt(c: Int): Float = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+
+                  private fun draw(cv: Canvas) {
+                      val d = dark
+                      p.style = Paint.Style.FILL
+                      p.shader = LinearGradient(0f, 0f, 0f, H * 0.62f, pal[0], pal[1], Shader.TileMode.CLAMP)
+                      cv.drawColor(0xFF000000.toInt()); p.alpha = 255; cv.drawRect(0f, 0f, W, H, p)
+                      p.shader = null
+                      if (d > 0.04f) for (i in 0 until 150) {
+                          val a = d * (0.5f + 0.5f * sin(t * (0.8f + starS[i]) + starP[i]))
+                          p.color = withA(Color.WHITE, (a * 255).toInt())
+                          cv.drawCircle(starX[i] * W + gx * W * 0.004f, starY[i] * H * 0.5f, 1f + starS[i] * 1.6f, p)
+                      }
+                      val fr = (hour - rise) / (setH - rise)
+                      val frc = fr.coerceIn(-0.12f, 1.12f)
+                      val sx = W * (0.12f + 0.76f * frc) + gx * W * 0.006f
+                      val sy = H * (0.54f - 0.43f * sin(PI.toFloat() * frc)) + gy * H * 0.003f
+                      val el = sin(PI.toFloat() * fr)
+                      if (fr > -0.12f && fr < 1.12f) {
+                          val hf = 1f - min(1f, max(0f, el) * 3f)
+                          val sa = 1f - d * 0.5f
+                          p.shader = RadialGradient(sx, sy, W * 0.3f, withA(mix(0xFFFFE9A0.toInt(), 0xFFFF8A3A.toInt(), hf), (sa * 110).toInt()), 0x00FFE9A0, Shader.TileMode.CLAMP)
+                          p.alpha = 255; cv.drawCircle(sx, sy, W * 0.3f, p)
+                          p.shader = null
+                          p.color = mix(0xFFFFF4C8.toInt(), 0xFFFFB45A.toInt(), hf)
+                          cv.drawCircle(sx, sy, W * 0.07f, p)
+                      }
+                      val nl = 24f - (setH - rise)
+                      val tn = if (hour >= setH) hour - setH else hour + 24f - setH
+                      val mf = tn / nl
+                      val mfc = mf.coerceIn(-0.12f, 1.12f)
+                      val mx = W * (0.88f - 0.76f * mfc) + gx * W * 0.006f
+                      val my = H * (0.54f - 0.43f * sin(PI.toFloat() * mfc)) + gy * H * 0.003f
+                      if (mf > -0.12f && mf < 1.12f) {
+                          val ma = min(1f, d * 1.6f)
+                          p.shader = RadialGradient(mx, my, W * 0.2f, withA(0xFFFFF6DC.toInt(), (ma * 90).toInt()), 0x00FFFFFF, Shader.TileMode.CLAMP)
+                          p.alpha = 255; cv.drawCircle(mx, my, W * 0.2f, p)
+                          p.shader = null
+                          p.color = withA(0xFFF5F0DE.toInt(), (ma * 255).toInt())
+                          cv.drawCircle(mx, my, W * 0.055f, p)
+                          p.color = withA(0xFF9A9A8C.toInt(), (ma * 50).toInt())
+                          cv.drawCircle(mx - W * 0.016f, my - W * 0.01f, W * 0.012f, p)
+                          cv.drawCircle(mx + W * 0.014f, my + W * 0.015f, W * 0.009f, p)
+                          cv.drawCircle(mx + W * 0.02f, my - W * 0.018f, W * 0.006f, p)
+                      }
+                      val cb = mix(0xFFFFFFFF.toInt(), 0xFF8E9AD0.toInt(), d)
+                      val cls = clouds
+                      if (cls != null) for (i in 0 until 7) {
+                          val spr = cls[i]
+                          val cx = (((cloudX[i] + t * cloudV[i]) % 1.4f) - 0.2f) * W + gx * W * 0.02f
+                          val cy = cloudY[i] * H + gy * H * 0.004f
+                          bp.color = withA(cb, (60 - 20 * d).toInt())
+                          cv.drawBitmap(spr, cx - spr.width / 2f, cy - spr.height / 2f, bp)
+                      }
+                      val sunLx = ((sx / W) - 0.5f) * 2f
+                      val moonLx = ((mx / W) - 0.5f) * 2f
+                      val lx = sunLx * (1f - d) + moonLx * d
+                      val wl = (0.5f - 0.5f * lx).coerceIn(0.12f, 0.88f)
+                      val dn = dunes
+                      for (i in 0 until 4) {
+                          val sh = gx * (0.012f + 0.017f * i) * W
+                          val vs = gy * H * 0.004f * (i + 1)
+                          val top = layerBase(i, H) - layerAmp(i, H)
+                          cv.save()
+                          cv.translate(sh, vs)
+                          p.style = Paint.Style.FILL
+                          p.shader = null
+                          p.color = pal[2]
+                          cv.drawPath(layerPath[i], p)
+                          if (dn != null) {
+                              rect.set(-0.12f * W, top, 1.12f * W, H + 20f)
+                              bp.color = withA(pal[3], (255 * wl).toInt())
+                              cv.drawBitmap(dn[i][0], null, rect, bp)
+                              bp.color = withA(pal[3], (255 * (1f - wl)).toInt())
+                              cv.drawBitmap(dn[i][1], null, rect, bp)
+                          }
+                          val fog = 0.55f - 0.15f * i
+                          val amp = layerAmp(i, H)
+                          p.shader = LinearGradient(0f, top, 0f, top + amp * 1.2f, withA(pal[1], (fog * 0.2f * 255).toInt()), withA(pal[1], (fog * 0.7f * 255).toInt()), Shader.TileMode.CLAMP)
+                          p.alpha = 255
+                          cv.drawPath(layerPath[i], p)
+                          p.shader = null
+                          cv.restore()
+                          if (i == 1) drawPyramids(cv)
+                      }
+                      val pm = palms
+                      if (pm != null) {
+                          val sh3 = gx * (0.012f + 0.017f * 3) * W
+                          val vs3 = gy * H * 0.004f * 4
+                          val mul = Color.rgb((255 * (1f - 0.6f * d)).toInt(), (255 * (1f - 0.55f * d)).toInt(), (255 * (1f - 0.3f * d)).toInt())
+                          tp.colorFilter = LightingColorFilter(mul, 0)
+                          for (q in 0 until 3) {
+                              val k = (((PALMX[q] + 0.12f) / 1.24f) * (NP - 1f)).toInt().coerceIn(0, NP - 1)
+                              val xs = (-0.12f + 1.24f * k / (NP - 1f)) * W + sh3
+                              val ys = layerBase(3, H) - layerAmp(3, H) * ridge[3][k] + vs3 + 6f
+                              val spr = pm[q]
+                              cv.save()
+                              cv.translate(xs, ys)
+                              cv.rotate(sin(t * 1.6f + q * 1.7f) * 1.8f)
+                              cv.drawBitmap(spr, -spr.width / 2f, -spr.height + 3f, tp)
+                              cv.restore()
+                          }
+                          tp.colorFilter = null
+                      }
+                      drawSand(cv)
+                      drawClock(cv)
+                  }
+
+                  private fun drawPyramids(cv: Canvas) {
+                      val shp = gx * (0.012f + 0.017f * 1.5f) * W
+                      val vsp = gy * H * 0.004f * 2.5f
+                      val lit = mix(pal[4], pal[1], 0.2f)
+                      val shd = mix(pal[5], pal[1], 0.2f)
+                      for (s in PYR) {
+                          val cx = s[0] * W + shp
+                          val hw = s[1] * W
+                          val ht = 1.27f * hw
+                          val by = s[2] * H + vsp
+                          p.style = Paint.Style.FILL
+                          p.shader = null
+                          path.reset()
+                          path.moveTo(cx - hw, by); path.lineTo(cx, by - ht); path.lineTo(cx, by); path.close()
+                          p.color = shd
+                          cv.drawPath(path, p)
+                          path.reset()
+                          path.moveTo(cx, by - ht); path.lineTo(cx + hw, by); path.lineTo(cx, by); path.close()
+                          p.color = lit
+                          cv.drawPath(path, p)
+                          p.style = Paint.Style.STROKE
+                          p.strokeWidth = max(1f, W * 0.002f)
+                          p.color = withA(Color.BLACK, 26)
+                          for (q in 1..9) {
+                              val yy = by - ht * q / 10f
+                              val half = hw * (1f - q / 10f)
+                              cv.drawLine(cx - half, yy, cx + half, yy, p)
+                          }
+                          p.style = Paint.Style.FILL
+                      }
+                  }
+
+                  private fun drawSand(cv: Canvas) {
+                      for (b in 0 until 9) bucketN[b] = 0
+                      var nAir = 0
+                      for (q in 0 until N) {
+                          if (!pact[q]) continue
+                          nAir++
+                          val a = (1f - page2[q] / plife[q]).coerceIn(0f, 1f).pow(0.6f) * 0.95f
+                          val lv = if (a > 0.66f) 2 else if (a > 0.33f) 1 else 0
+                          val b = (psz[q] - 1) * 3 + lv
+                          val arr = bucketPts[b]
+                          val c = bucketN[b]
+                          arr[c * 2] = ppx[q]
+                          arr[c * 2 + 1] = ppy[q]
+                          bucketN[b] = c + 1
+                      }
+                      val haze = min(0.22f, nAir / 7000f) + 0.28f * stormI
+                      if (haze > 0.01f) {
+                          p.style = Paint.Style.FILL
+                          p.shader = null
+                          p.color = withA(mix(pal[3], pal[1], 0.4f), (haze * 255).toInt())
+                          cv.drawRect(0f, 0f, W, H, p)
+                      }
+                      val partCol = mix(pal[3], pal[2], 0.45f)
+                      p.style = Paint.Style.STROKE
+                      p.strokeCap = Paint.Cap.SQUARE
+                      for (b in 0 until 9) {
+                          if (bucketN[b] == 0) continue
+                          p.strokeWidth = ((b / 3) + 1) * W * 0.0035f
+                          p.color = withA(partCol, ALV[b % 3])
+                          cv.drawPoints(bucketPts[b], 0, bucketN[b] * 2, p)
+                      }
+                      p.style = Paint.Style.FILL
+                      p.strokeCap = Paint.Cap.BUTT
+                  }
+
+                  private fun drawClock(cv: Canvas) {
+                      val x = W * 0.95f
+                      val y = H * 0.745f
+                      val lum = lumAt(mix(pal[2], pal[3], 0.5f))
+                      val f = ((lum - 0.5f) / 0.1f).coerceIn(0f, 1f)
+                      tp.style = Paint.Style.FILL
+                      tp.textAlign = Paint.Align.RIGHT
+                      tp.color = mix(Color.WHITE, Color.BLACK, f)
+                      tp.textSize = W * 0.052f
+                      cv.drawText(timeStr, x, y, tp)
+                      tp.textSize = W * 0.031f
+                      tp.alpha = 215
+                      cv.drawText(dateStr, x, y + W * 0.05f, tp)
+                  }
+              }
+          }
+          EOF
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK as release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Desert.apk
+          gh release create d${{ github.run_id }} Desert.apk --title "Desert ${{ github.run_number }}" --notes "APK"
